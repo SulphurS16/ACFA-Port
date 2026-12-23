@@ -7,6 +7,7 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <mutex>
 #include <set>
@@ -15,8 +16,12 @@
 #include "common/file.h"
 #include "runtime/config.h"
 #include "runtime/gpu/display.h"
+#include "runtime/gpu/window.h"
 #include "runtime/log.h"
 #include "runtime/ui/overlay.h"
+#ifndef _WIN32
+#include "runtime/linux/vkd3d_compile.h"
+#endif
 
 namespace rt::gpu {
 namespace {
@@ -62,6 +67,30 @@ Device& device() { return g_dev; }
 namespace {
 std::atomic<u64> g_compile_us{0};
 std::atomic<u32> g_compiles{0}, g_cache_hits{0};
+
+#ifndef _WIN32
+// Linux: compiled shaders in blobs of DXVK native's ABI (vkd3d's own blobs have the Windows one).
+class VectorBlob final : public ID3DBlob {
+ public:
+  explicit VectorBlob(std::vector<u8> bytes) : bytes_(std::move(bytes)) {}
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID, void** out) override {
+    *out = nullptr;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG n = --refs_;
+    if (!n) delete this;
+    return n;
+  }
+  LPVOID STDMETHODCALLTYPE GetBufferPointer() override { return bytes_.data(); }
+  SIZE_T STDMETHODCALLTYPE GetBufferSize() override { return bytes_.size(); }
+
+ private:
+  std::vector<u8> bytes_;
+  std::atomic<ULONG> refs_{1};
+};
+#endif
 }  // namespace
 ID3DBlob* compile_hlsl(const std::string& src, const char* entry, const char* target) {
   const UINT flags = D3DCOMPILE_OPTIMIZATION_LEVEL3;
@@ -76,12 +105,19 @@ ID3DBlob* compile_hlsl(const std::string& src, const char* entry, const char* ta
     if (std::filesystem::exists(file, ec)) {
       try {
         std::vector<u8> bin = acfa::read_file(file);
+#ifndef _WIN32
+        if (!bin.empty()) {
+          g_cache_hits.fetch_add(1);
+          return new VectorBlob(std::move(bin));
+        }
+#else
         ID3DBlob* blob = nullptr;
         if (!bin.empty() && SUCCEEDED(D3DCreateBlob(bin.size(), &blob))) {
           std::memcpy(blob->GetBufferPointer(), bin.data(), bin.size());
           g_cache_hits.fetch_add(1);
           return blob;
         }
+#endif
       } catch (...) {
       }
     }
@@ -89,7 +125,14 @@ ID3DBlob* compile_hlsl(const std::string& src, const char* entry, const char* ta
   ID3DBlob* code = nullptr;
   ID3DBlob* err = nullptr;
   auto t0 = std::chrono::steady_clock::now();
+#ifdef _WIN32
   HRESULT hr = D3DCompile(src.data(), src.size(), nullptr, nullptr, nullptr, entry, target, flags, 0, &code, &err);
+#else
+  std::vector<u8> bytes, errors;
+  HRESULT hr = vkd3d_compile(src, entry, target, flags, &bytes, &errors) ? S_OK : E_FAIL;
+  if (!bytes.empty()) code = new VectorBlob(std::move(bytes));
+  if (!errors.empty()) err = new VectorBlob(std::move(errors));
+#endif
   u64 us = u64(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
   u64 total = g_compile_us.fetch_add(us) + us;
   u32 n = g_compiles.fetch_add(1) + 1;
@@ -132,7 +175,11 @@ bool device_init(void* hwnd) {
   DXGI_ADAPTER_DESC ad{};
   adapter->GetDesc(&ad);
   char name[128];
+#ifdef _WIN32
   WideCharToMultiByte(CP_UTF8, 0, ad.Description, -1, name, sizeof name, nullptr, nullptr);
+#else
+  std::snprintf(name, sizeof name, "%ls", ad.Description);
+#endif
   D3D11_FEATURE_DATA_D3D11_OPTIONS opt{};
   if (SUCCEEDED(g_dev.dev->CheckFeatureSupport(D3D11_FEATURE_D3D11_OPTIONS, &opt, sizeof opt)))
     g_dev.no_overwrite_srv = opt.MapNoOverwriteOnDynamicBufferSRV;
@@ -140,9 +187,9 @@ bool device_init(void* hwnd) {
         (unsigned long long)(ad.DedicatedVideoMemory >> 20), g_dev.no_overwrite_srv ? "supported" : "not supported");
   if (hwnd) {
     g_hwnd = static_cast<HWND>(hwnd);
-    RECT rc{};
-    GetClientRect(g_hwnd, &rc);
-    if (rc.right > 0 && rc.bottom > 0) g_dev.width = u32(rc.right), g_dev.height = u32(rc.bottom);
+    int cw = 0, ch = 0;
+    window_client_size(&cw, &ch);
+    if (cw > 0 && ch > 0) g_dev.width = u32(cw), g_dev.height = u32(ch);
     IDXGIFactory2* fac = nullptr;
     adapter->GetParent(__uuidof(IDXGIFactory2), reinterpret_cast<void**>(&fac));
     // Tearing support (DXGI 1.5): needed to present at the game's own rate on variable-refresh
@@ -209,9 +256,10 @@ void report_failure(const char* what, HRESULT hr) {
 // The swap chain follows the window's client size (resizing, borderless fullscreen), checked
 // before each present on the presenting thread.
 void resize_to_window() {
-  RECT rc{};
-  if (!g_hwnd || !GetClientRect(g_hwnd, &rc) || rc.right <= 0 || rc.bottom <= 0) return;  // minimized: keep the buffers
-  u32 w = u32(rc.right), h = u32(rc.bottom);
+  int cw = 0, ch = 0;
+  if (g_hwnd) window_client_size(&cw, &ch);
+  if (cw <= 0 || ch <= 0) return;  // minimized: keep the buffers
+  u32 w = u32(cw), h = u32(ch);
   if (w == g_dev.width && h == g_dev.height) return;
   g_dev.ctx->OMSetRenderTargets(0, nullptr, nullptr);
   if (g_dev.backbuffer_rtv) g_dev.backbuffer_rtv->Release();
@@ -240,11 +288,7 @@ void enter_exclusive() {
   want.Width = g_excl_w ? g_excl_w.load() : u32(od.DesktopCoordinates.right - od.DesktopCoordinates.left);
   want.Height = g_excl_h ? g_excl_h.load() : u32(od.DesktopCoordinates.bottom - od.DesktopCoordinates.top);
   u32 hz = g_excl_hz.load();
-  if (!hz) {
-    DEVMODEW dm{};
-    dm.dmSize = sizeof dm;
-    if (EnumDisplaySettingsW(od.DeviceName, ENUM_CURRENT_SETTINGS, &dm)) hz = dm.dmDisplayFrequency;
-  }
+  if (!hz) hz = display::output_refresh_hz(od);
   want.RefreshRate = DXGI_RATIONAL{hz, hz ? 1u : 0u};
   want.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
   DXGI_MODE_DESC mode{};
@@ -277,7 +321,7 @@ void update_exclusive() {
   if (req == 0) {
     g_excl_wanted = false;
     if (g_exclusive) leave_exclusive();
-    PostMessageW(g_hwnd, WM_APP + 1, 0, 0);  // the window applies its own mode (window.cpp)
+    window_exclusive_left();  // the window applies its own mode
   } else if (req == 1) {
     g_excl_wanted = true;
     g_excl_need_back = false;
@@ -285,7 +329,7 @@ void update_exclusive() {
     enter_exclusive();
   } else if (g_excl_wanted) {
     BOOL fs = FALSE;
-    bool front = GetForegroundWindow() == g_hwnd;
+    bool front = window_in_front();
     if (g_exclusive && SUCCEEDED(g_dev.swap->GetFullscreenState(&fs, nullptr)) && !fs) {  // DXGI left it
       g_exclusive = false;
       display::set_exclusive(false);

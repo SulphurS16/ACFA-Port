@@ -393,18 +393,9 @@ bool get_merged(XINPUT_STATE* out) {
   if (g_snap.empty()) return false;
   XINPUT_STATE m{};
   std::string in_use;
-  auto stick = [](SHORT* x, SHORT* y, SHORT nx, SHORT ny) {  // the farther of the two
-    if (std::abs(int(nx)) + std::abs(int(ny)) > std::abs(int(*x)) + std::abs(int(*y))) *x = nx, *y = ny;
-  };
   for (const Entry& e : g_snap) {
     if (!e.active) continue;
-    const XINPUT_GAMEPAD& g = e.st.Gamepad;
-    m.Gamepad.wButtons |= g.wButtons;
-    m.Gamepad.bLeftTrigger = std::max(m.Gamepad.bLeftTrigger, g.bLeftTrigger);
-    m.Gamepad.bRightTrigger = std::max(m.Gamepad.bRightTrigger, g.bRightTrigger);
-    stick(&m.Gamepad.sThumbLX, &m.Gamepad.sThumbLY, g.sThumbLX, g.sThumbLY);
-    stick(&m.Gamepad.sThumbRX, &m.Gamepad.sThumbRY, g.sThumbRX, g.sThumbRY);
-    m.dwPacketNumber += e.st.dwPacketNumber;
+    merge(&m, e.st);
     in_use += (in_use.empty() ? "" : ", ") + (e.xindex >= 0 ? "XInput " + std::to_string(e.xindex) : std::string(e.name));
   }
   if (in_use != g_in_use) {

@@ -10,6 +10,9 @@
 // in (an interrupted commit is repaired the next time the directory is used).
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 #include <algorithm>
 #include <filesystem>
@@ -159,10 +162,15 @@ const char* content_name(u32 type) {
 
 // Last modification time of a host file or directory, in seconds since 1970.
 s64 host_mtime(const fs::path& p) {
+#ifdef _WIN32
   WIN32_FILE_ATTRIBUTE_DATA a;
   if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &a)) return 0;
   u64 t = (u64(a.ftLastWriteTime.dwHighDateTime) << 32) | a.ftLastWriteTime.dwLowDateTime;
   return s64(t / 10000000ull) - 11644473600ll;
+#else
+  struct stat a{};
+  return ::stat(p.c_str(), &a) == 0 ? s64(a.st_mtime) : 0;
+#endif
 }
 
 s32 free_kb(const fs::path& p) {

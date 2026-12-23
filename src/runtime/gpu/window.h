@@ -36,6 +36,12 @@ void window_move_to_monitor(const std::string& device);
 // to capture, focus loss releases it).
 void window_set_mouse_capture(bool on);
 bool window_mouse_captured();
+// The pointer in client coordinates (pixels); false without a window.
+bool window_cursor_pos(int* x, int* y);
+// Whether the window is the one in front (has the keyboard focus).
+bool window_in_front();
+// Any thread: exclusive fullscreen was left; the window takes the configured mode.
+void window_exclusive_left();
 // Any thread, asynchronous: mouse capture for mouse look on or off (the game's menus give the
 // mouse back, gameplay takes it), and the cursor's look brought up to date (the menu cursor).
 void window_request_mouse_capture(bool on);

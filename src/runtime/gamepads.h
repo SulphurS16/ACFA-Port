@@ -30,6 +30,9 @@ void vibrate(int slot, WORD left, WORD right);
 // menus twice, and a player's DualSense behind another device drove the menus but not the AC
 // (players' reports, 2026-11-13).
 bool get_merged(XINPUT_STATE* out);
+// One controller's state added to a merged one (get_merged): its buttons, the stronger trigger
+// and the farther stick.
+void merge(XINPUT_STATE* merged, const XINPUT_STATE& one);
 
 // One input report of a PlayStation controller (report id first) in XInput's layout; false when
 // it is not a state report.

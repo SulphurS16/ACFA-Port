@@ -4,8 +4,15 @@
 #include <windows.h>
 #include <xinput.h>
 #include <d3d11_1.h>
+#ifdef _WIN32
 #include <d2d1_1.h>
 #include <dwrite.h>
+#else
+#include <SDL3/SDL_keyboard.h>
+#include <pango/pangocairo.h>
+
+#include <filesystem>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -19,6 +26,7 @@
 #include "runtime/bindings.h"
 #include "runtime/config.h"
 #include "runtime/gamepads.h"
+#include "runtime/gpu/d3d11_device.h"
 #include "runtime/gpu/display.h"
 #include "runtime/gpu/window.h"
 #include "runtime/input.h"
@@ -868,7 +876,11 @@ bool on_key(u32 vk, bool down, bool repeat) {
     }
     return true;
   }
+#ifdef _WIN32
   bool shift = GetKeyState(VK_SHIFT) < 0;
+#else
+  bool shift = SDL_GetModState() & SDL_KMOD_SHIFT;
+#endif
   switch (vk) {
     case VK_UP: move_focus(-1); break;
     case VK_DOWN: move_focus(1); break;
@@ -1060,34 +1072,71 @@ u16 pad_suppressed(u32 port, u16 buttons) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Drawing (presenting thread): Direct2D/DirectWrite on the swap chain's back buffer. Its D3D11
-// pipeline state is kept apart from the renderer's (SwapDeviceContextState).
+// Drawing (presenting thread): Direct2D/DirectWrite on the swap chain's back buffer (Windows), or
+// Cairo/Pango into an image laid over it (Linux). Its D3D11 pipeline state is kept apart from the
+// renderer's (SwapDeviceContextState).
 namespace {
+
+enum class Weight { Normal, SemiBold };
+enum class Align { Leading, Trailing, Center };
+
+#ifdef _WIN32
+using Font = IDWriteTextFormat;
+#else
+struct Font {
+  PangoFontDescription* desc = nullptr;
+  PangoAlignment align = PANGO_ALIGN_LEFT;
+  bool wrap = false, top = false;  // word wrapping, set at the top of its box (else centred)
+};
+#endif
 
 struct Gfx {
   bool tried = false, ok = false;
+#ifdef _WIN32
   ID2D1Factory1* factory = nullptr;
   ID2D1Device* device = nullptr;
   ID2D1DeviceContext* dc = nullptr;
   IDWriteFactory* dw = nullptr;
-  IDWriteTextFormat *title = nullptr, *subtitle = nullptr, *label = nullptr, *value = nullptr, *small = nullptr, *help = nullptr,
-                    *tab = nullptr, *button = nullptr;
-  // System dialogs: heading, wrapped text, list rows, dates, on-screen keys.
-  IDWriteTextFormat *dlg_title = nullptr, *body = nullptr, *row = nullptr, *date = nullptr, *key = nullptr;
   ID2D1SolidColorBrush* brush = nullptr;
   ID2D1LinearGradientBrush* select = nullptr;
+#else
+  cairo_surface_t* image = nullptr;  // premultiplied BGRA, the window's size
+  cairo_t* cr = nullptr;
+  PangoLayout* layout = nullptr;
+  u32 w = 0, h = 0;
+  ID3D11Texture2D* tex = nullptr;
+  ID3D11ShaderResourceView* srv = nullptr;
+  ID3D11VertexShader* vs = nullptr;
+  ID3D11PixelShader* ps = nullptr;
+  ID3D11BlendState* blend = nullptr;
+#endif
+  Font *title = nullptr, *subtitle = nullptr, *label = nullptr, *value = nullptr, *small = nullptr, *help = nullptr, *tab = nullptr,
+       *button = nullptr;
+  // System dialogs: heading, wrapped text, list rows, dates, on-screen keys.
+  Font *dlg_title = nullptr, *body = nullptr, *row = nullptr, *date = nullptr, *key = nullptr;
   ID3DDeviceContextState* state = nullptr;
 };
 Gfx g_gfx;
 
-IDWriteTextFormat* text_format(const wchar_t* family, float size, DWRITE_FONT_WEIGHT weight, DWRITE_TEXT_ALIGNMENT align) {
+#ifdef _WIN32
+std::wstring widen(const std::string& s) { return std::wstring(s.begin(), s.end()); }
+
+Font* text_format(const char* family, float size, Weight weight, Align align) {
   IDWriteTextFormat* f = nullptr;
-  if (FAILED(g_gfx.dw->CreateTextFormat(family, nullptr, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"en-us", &f)))
+  if (FAILED(g_gfx.dw->CreateTextFormat(widen(family).c_str(), nullptr, weight == Weight::SemiBold ? DWRITE_FONT_WEIGHT_SEMI_BOLD : DWRITE_FONT_WEIGHT_NORMAL,
+                                        DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, L"en-us", &f)))
     return nullptr;
-  f->SetTextAlignment(align);
+  f->SetTextAlignment(align == Align::Leading    ? DWRITE_TEXT_ALIGNMENT_LEADING
+                      : align == Align::Trailing ? DWRITE_TEXT_ALIGNMENT_TRAILING
+                                                 : DWRITE_TEXT_ALIGNMENT_CENTER);
   f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
   f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
   return f;
+}
+
+void wrap_at_top(Font* f) {
+  f->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+  f->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
 }
 
 bool has_font(const wchar_t* family) {
@@ -1100,8 +1149,8 @@ bool has_font(const wchar_t* family) {
   return exists;
 }
 
-bool init_gfx(ID3D11Device* dev) {
-  g_gfx.tried = true;
+// Direct2D on the D3D11 device, DirectWrite, and the brushes; `sans` is the system's sans font.
+bool init_backend(ID3D11Device* dev, const char** sans) {
   D2D1_FACTORY_OPTIONS fo{};
   if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, __uuidof(ID2D1Factory1), &fo, reinterpret_cast<void**>(&g_gfx.factory))))
     return false;
@@ -1111,37 +1160,6 @@ bool init_gfx(ID3D11Device* dev) {
   dxgi->Release();
   if (FAILED(hr) || FAILED(g_gfx.device->CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE, &g_gfx.dc))) return false;
   if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&g_gfx.dw)))) return false;
-  ID3D11Device1* dev1 = nullptr;
-  if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D11Device1), reinterpret_cast<void**>(&dev1)))) {
-    D3D_FEATURE_LEVEL fl = dev->GetFeatureLevel();
-    dev1->CreateDeviceContextState(0, &fl, 1, D3D11_SDK_VERSION, __uuidof(ID3D11Device1), nullptr, &g_gfx.state);
-    dev1->Release();
-  }
-  if (!g_gfx.state) return false;
-  // The game's option screens use a classical serif for captions and a plain sans for values:
-  // Times New Roman and Bahnschrift (Segoe UI where missing), from the system's own fonts.
-  const wchar_t* serif = L"Times New Roman";
-  const wchar_t* sans = has_font(L"Bahnschrift") ? L"Bahnschrift" : L"Segoe UI";
-  g_gfx.title = text_format(serif, 40, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING);
-  g_gfx.subtitle = text_format(serif, 25, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING);
-  g_gfx.label = text_format(serif, 25, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING);
-  g_gfx.value = text_format(sans, 20, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
-  g_gfx.small = text_format(sans, 14, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING);
-  g_gfx.help = text_format(sans, 20, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING);
-  g_gfx.tab = text_format(sans, 17, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
-  g_gfx.button = text_format(serif, 25, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_CENTER);
-  g_gfx.dlg_title = text_format(serif, 34, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING);
-  g_gfx.body = text_format(sans, 19, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_LEADING);
-  if (g_gfx.body) {
-    g_gfx.body->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-    g_gfx.body->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-  }
-  g_gfx.row = text_format(sans, 20, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_LEADING);
-  g_gfx.date = text_format(sans, 16, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_TEXT_ALIGNMENT_TRAILING);
-  g_gfx.key = text_format(sans, 18, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_CENTER);
-  if (!g_gfx.title || !g_gfx.subtitle || !g_gfx.label || !g_gfx.value || !g_gfx.small || !g_gfx.help || !g_gfx.tab || !g_gfx.button ||
-      !g_gfx.dlg_title || !g_gfx.body || !g_gfx.row || !g_gfx.date || !g_gfx.key)
-    return false;
   g_gfx.dc->CreateSolidColorBrush(D2D1::ColorF(1, 1, 1, 1), &g_gfx.brush);
   D2D1_GRADIENT_STOP stops[2] = {{0, D2D1::ColorF(0.27f, 0.32f, 0.37f, 1)}, {1, D2D1::ColorF(0.10f, 0.12f, 0.15f, 1)}};
   ID2D1GradientStopCollection* sc = nullptr;
@@ -1150,17 +1168,28 @@ bool init_gfx(ID3D11Device* dev) {
     g_gfx.dc->CreateLinearGradientBrush(D2D1::LinearGradientBrushProperties({0, 0}, {0, 1}), sc, &g_gfx.select);
     sc->Release();
   }
-  if (!g_gfx.brush || !g_gfx.select) return false;
-  LOG_I("ui", "PC SETTINGS drawing ready (Direct2D; fonts %ls / %ls)", serif, sans);
-  return true;
+  *sans = has_font(L"Bahnschrift") ? "Bahnschrift" : "Segoe UI";
+  return g_gfx.brush && g_gfx.select;
 }
 
-std::wstring widen(const std::string& s) { return std::wstring(s.begin(), s.end()); }
+const char* kBackendName = "Direct2D";
 
-void color(float g, float a = 1) { g_gfx.brush->SetColor(D2D1::ColorF(g, g, g, a)); }
+void color_rgba(float r, float g, float b, float a) { g_gfx.brush->SetColor(D2D1::ColorF(r, g, b, a)); }
 
-void text(const std::string& s, IDWriteTextFormat* f, float x0, float y0, float x1, float y1, float g) {
-  color(g);
+void reset_transform() {
+  g_gfx.dc->SetTransform(D2D1::Matrix3x2F::Identity());
+  g_gfx.dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+  g_gfx.dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+}
+
+void set_canvas(const Canvas& c) { g_gfx.dc->SetTransform(D2D1::Matrix3x2F::Scale(c.scale, c.scale) * D2D1::Matrix3x2F::Translation(c.ox, c.oy)); }
+
+void fill_rect(float x0, float y0, float x1, float y1) { g_gfx.dc->FillRectangle(D2D1::RectF(x0, y0, x1, y1), g_gfx.brush); }
+
+void stroke_rect(float x0, float y0, float x1, float y1) { g_gfx.dc->DrawRectangle(D2D1::RectF(x0, y0, x1, y1), g_gfx.brush, 1.0f); }
+
+void text(const std::string& s, Font* f, float x0, float y0, float x1, float y1, float g) {
+  color_rgba(g, g, g, 1);
   std::wstring w = widen(s);
   // A line wider than its box is set smaller until it fits (long captions and tags), not cut off.
   IDWriteTextLayout* tl = nullptr;
@@ -1176,16 +1205,22 @@ void text(const std::string& s, IDWriteTextFormat* f, float x0, float y0, float 
   g_gfx.dc->DrawText(w.c_str(), UINT32(w.size()), f, D2D1::RectF(x0, y0, x1, y1), g_gfx.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
-void line(float x0, float y0, float x1, float y1, float g) {
-  color(g);
-  g_gfx.dc->DrawLine({x0, y0}, {x1, y1}, g_gfx.brush, 1.0f);
+// UTF-8 text (save titles and details carry full-width characters).
+std::wstring wide(const std::string& s) {
+  if (s.empty()) return {};
+  int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
+  std::wstring w(size_t(n), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), w.data(), n);
+  return w;
+}
+void wtext(const std::wstring& w, Font* f, const Box& b, float g) {
+  color_rgba(g, g, g, 1);
+  g_gfx.dc->DrawText(w.c_str(), UINT32(w.size()), f, D2D1::RectF(b.x0, b.y0, b.x1, b.y1), g_gfx.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
 }
 
-void frame(float x0, float y0, float x1, float y1, float outer, float inner) {
-  color(outer);
-  g_gfx.dc->DrawRectangle(D2D1::RectF(x0 + 0.5f, y0 + 0.5f, x1 - 0.5f, y1 - 0.5f), g_gfx.brush, 1.0f);
-  color(inner);
-  g_gfx.dc->DrawRectangle(D2D1::RectF(x0 + 3.5f, y0 + 3.5f, x1 - 3.5f, y1 - 3.5f), g_gfx.brush, 1.0f);
+void line(float x0, float y0, float x1, float y1, float g) {
+  color_rgba(g, g, g, 1);
+  g_gfx.dc->DrawLine({x0, y0}, {x1, y1}, g_gfx.brush, 1.0f);
 }
 
 void selected_fill(float x0, float y0, float x1, float y1) {
@@ -1207,12 +1242,253 @@ void triangle(float cx, float cy, float dx, float dy, float g) {
     sink->EndFigure(D2D1_FIGURE_END_CLOSED);
     sink->Close();
     sink->Release();
-    color(g);
+    color_rgba(g, g, g, 1);
     g_gfx.dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     g_gfx.dc->FillGeometry(path, g_gfx.brush);
     g_gfx.dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
   }
   path->Release();
+}
+#else
+Font* text_format(const char* family, float size, Weight weight, Align align) {
+  auto* f = new Font;
+  f->desc = pango_font_description_new();
+  pango_font_description_set_family(f->desc, family);
+  pango_font_description_set_weight(f->desc, weight == Weight::SemiBold ? PANGO_WEIGHT_SEMIBOLD : PANGO_WEIGHT_NORMAL);
+  pango_font_description_set_absolute_size(f->desc, size * PANGO_SCALE);  // pixels, as DirectWrite's DIPs
+  f->align = align == Align::Leading ? PANGO_ALIGN_LEFT : align == Align::Trailing ? PANGO_ALIGN_RIGHT : PANGO_ALIGN_CENTER;
+  return f;
+}
+
+void wrap_at_top(Font* f) { f->wrap = f->top = true; }
+
+// The composition over the back buffer: the image as a texture, premultiplied alpha blending.
+const char* kCompositeHlsl = R"(
+Texture2D<float4> t0 : register(t0);
+float4 vs_main(uint id : SV_VertexID) : SV_Position { return float4(float2((id << 1) & 2, id & 2) * float2(2, -2) + float2(-1, 1), 0, 1); }
+float4 ps_main(float4 pos : SV_Position) : SV_Target { return t0.Load(int3(pos.xy, 0)); }
+)";
+
+// The compositing shaders and blend state; the image and its texture follow the window's size
+// (image_for). Families are fontconfig lists: the Windows fonts where installed, else their
+// metric-compatible or generic substitutes.
+bool init_backend(ID3D11Device* dev, const char** sans) {
+  ID3DBlob* vs = gpu::compile_hlsl(kCompositeHlsl, "vs_main", "vs_5_0");
+  ID3DBlob* ps = gpu::compile_hlsl(kCompositeHlsl, "ps_main", "ps_5_0");
+  if (vs) dev->CreateVertexShader(vs->GetBufferPointer(), vs->GetBufferSize(), nullptr, &g_gfx.vs);
+  if (ps) dev->CreatePixelShader(ps->GetBufferPointer(), ps->GetBufferSize(), nullptr, &g_gfx.ps);
+  if (vs) vs->Release();
+  if (ps) ps->Release();
+  D3D11_BLEND_DESC bd{};
+  D3D11_RENDER_TARGET_BLEND_DESC& rt = bd.RenderTarget[0];
+  rt.BlendEnable = TRUE;
+  rt.SrcBlend = rt.SrcBlendAlpha = D3D11_BLEND_ONE;
+  rt.DestBlend = rt.DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+  rt.BlendOp = rt.BlendOpAlpha = D3D11_BLEND_OP_ADD;
+  rt.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL;
+  dev->CreateBlendState(&bd, &g_gfx.blend);
+  *sans = "Bahnschrift, Segoe UI, sans-serif";
+  return g_gfx.vs && g_gfx.ps && g_gfx.blend;
+}
+
+const char* kBackendName = "Cairo/Pango";
+
+bool image_for(ID3D11Device* dev, u32 w, u32 h) {
+  if (g_gfx.tex && g_gfx.w == w && g_gfx.h == h) return true;
+  if (g_gfx.layout) g_object_unref(g_gfx.layout);
+  if (g_gfx.cr) cairo_destroy(g_gfx.cr);
+  if (g_gfx.image) cairo_surface_destroy(g_gfx.image);
+  if (g_gfx.srv) g_gfx.srv->Release();
+  if (g_gfx.tex) g_gfx.tex->Release();
+  g_gfx.layout = nullptr;
+  g_gfx.cr = nullptr;
+  g_gfx.srv = nullptr;
+  g_gfx.tex = nullptr;
+  g_gfx.image = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, int(w), int(h));
+  if (cairo_surface_status(g_gfx.image) != CAIRO_STATUS_SUCCESS) return false;
+  g_gfx.cr = cairo_create(g_gfx.image);
+  g_gfx.layout = pango_cairo_create_layout(g_gfx.cr);
+  cairo_font_options_t* fo = cairo_font_options_create();
+  cairo_font_options_set_antialias(fo, CAIRO_ANTIALIAS_GRAY);
+  cairo_font_options_set_hint_metrics(fo, CAIRO_HINT_METRICS_OFF);  // widths scale with the canvas
+  pango_cairo_context_set_font_options(pango_layout_get_context(g_gfx.layout), fo);
+  cairo_font_options_destroy(fo);
+  D3D11_TEXTURE2D_DESC td{};
+  td.Width = w;
+  td.Height = h;
+  td.MipLevels = 1;
+  td.ArraySize = 1;
+  td.Format = DXGI_FORMAT_B8G8R8A8_UNORM;  // Cairo's ARGB32 in memory on little-endian machines
+  td.SampleDesc.Count = 1;
+  td.Usage = D3D11_USAGE_DEFAULT;
+  td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+  if (FAILED(dev->CreateTexture2D(&td, nullptr, &g_gfx.tex)) || FAILED(dev->CreateShaderResourceView(g_gfx.tex, nullptr, &g_gfx.srv))) return false;
+  g_gfx.w = w;
+  g_gfx.h = h;
+  return true;
+}
+
+// Uploads the image and lays it over the render target (the context's state is the overlay's own).
+void composite(ID3D11DeviceContext* ctx, ID3D11RenderTargetView* rtv) {
+  cairo_surface_flush(g_gfx.image);
+  ctx->UpdateSubresource(g_gfx.tex, 0, nullptr, cairo_image_surface_get_data(g_gfx.image), UINT(cairo_image_surface_get_stride(g_gfx.image)), 0);
+  D3D11_VIEWPORT vp{0, 0, float(g_gfx.w), float(g_gfx.h), 0, 1};
+  ctx->OMSetRenderTargets(1, &rtv, nullptr);
+  ctx->OMSetBlendState(g_gfx.blend, nullptr, 0xffffffff);
+  ctx->RSSetViewports(1, &vp);
+  ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+  ctx->VSSetShader(g_gfx.vs, nullptr, 0);
+  ctx->PSSetShader(g_gfx.ps, nullptr, 0);
+  ctx->PSSetShaderResources(0, 1, &g_gfx.srv);
+  ctx->Draw(3, 0);
+  ID3D11ShaderResourceView* none = nullptr;
+  ctx->PSSetShaderResources(0, 1, &none);
+}
+
+void color_rgba(float r, float g, float b, float a) { cairo_set_source_rgba(g_gfx.cr, r, g, b, a); }
+
+void reset_transform() {
+  cairo_identity_matrix(g_gfx.cr);
+  cairo_set_antialias(g_gfx.cr, CAIRO_ANTIALIAS_NONE);
+}
+
+void set_canvas(const Canvas& c) {
+  cairo_identity_matrix(g_gfx.cr);
+  cairo_translate(g_gfx.cr, c.ox, c.oy);
+  cairo_scale(g_gfx.cr, c.scale, c.scale);
+}
+
+void fill_rect(float x0, float y0, float x1, float y1) {
+  cairo_rectangle(g_gfx.cr, x0, y0, x1 - x0, y1 - y0);
+  cairo_fill(g_gfx.cr);
+}
+
+void stroke_rect(float x0, float y0, float x1, float y1) {
+  cairo_rectangle(g_gfx.cr, x0, y0, x1 - x0, y1 - y0);
+  cairo_set_line_width(g_gfx.cr, 1.0);
+  cairo_stroke(g_gfx.cr);
+}
+
+// UTF-8 text in its box, clipped; aligned and centred as the DirectWrite formats. `fit`: a line
+// wider than its box is set smaller until it fits (long captions and tags), not cut off.
+void layout_text(const std::string& s, Font* f, const Box& b, float g, bool fit) {
+  cairo_t* cr = g_gfx.cr;
+  PangoLayout* l = g_gfx.layout;
+  float bw = b.x1 - b.x0, bh = b.y1 - b.y0;
+  pango_cairo_update_layout(cr, l);
+  pango_layout_set_font_description(l, f->desc);
+  pango_layout_set_text(l, s.data(), int(s.size()));
+  pango_layout_set_alignment(l, f->align);
+  pango_layout_set_wrap(l, PANGO_WRAP_WORD);
+  pango_layout_set_width(l, f->wrap ? int(bw * PANGO_SCALE) : -1);
+  int tw = 0, th = 0;
+  pango_layout_get_size(l, &tw, &th);
+  if (fit && !f->wrap && bw > 0 && bh > 0 && tw > bw * PANGO_SCALE) {
+    PangoFontDescription* d = pango_font_description_copy(f->desc);
+    pango_font_description_set_absolute_size(d, pango_font_description_get_size(f->desc) * 0.98 * bw * PANGO_SCALE / tw);
+    pango_layout_set_font_description(l, d);
+    pango_font_description_free(d);
+    pango_layout_get_size(l, &tw, &th);
+  }
+  float w = float(tw) / PANGO_SCALE, h = float(th) / PANGO_SCALE;
+  float x = f->wrap || f->align == PANGO_ALIGN_LEFT ? b.x0 : f->align == PANGO_ALIGN_RIGHT ? b.x1 - w : b.x0 + (bw - w) / 2;
+  float y = f->top ? b.y0 : b.y0 + (bh - h) / 2;
+  cairo_save(cr);
+  cairo_rectangle(cr, b.x0, b.y0, bw, bh);
+  cairo_clip(cr);
+  color_rgba(g, g, g, 1);
+  cairo_move_to(cr, x, y);
+  pango_cairo_show_layout(cr, l);
+  cairo_restore(cr);
+}
+
+void text(const std::string& s, Font* f, float x0, float y0, float x1, float y1, float g) { layout_text(s, f, Box{x0, y0, x1, y1}, g, true); }
+
+// Dialog text as on Windows: wide strings (UTF-8 converted for Pango), clipped to the box.
+std::wstring wide(const std::string& s) { return std::filesystem::path(std::u8string(s.begin(), s.end())).wstring(); }
+void wtext(const std::wstring& w, Font* f, const Box& b, float g) {
+  std::u8string u = std::filesystem::path(w).u8string();
+  layout_text(std::string(u.begin(), u.end()), f, b, g, false);
+}
+
+void line(float x0, float y0, float x1, float y1, float g) {
+  color_rgba(g, g, g, 1);
+  cairo_move_to(g_gfx.cr, x0, y0);
+  cairo_line_to(g_gfx.cr, x1, y1);
+  cairo_set_line_width(g_gfx.cr, 1.0);
+  cairo_stroke(g_gfx.cr);
+}
+
+void selected_fill(float x0, float y0, float x1, float y1) {
+  cairo_pattern_t* p = cairo_pattern_create_linear(0, y0, 0, y1);
+  cairo_pattern_add_color_stop_rgba(p, 0, 0.27, 0.32, 0.37, 1);
+  cairo_pattern_add_color_stop_rgba(p, 1, 0.10, 0.12, 0.15, 1);
+  cairo_set_source(g_gfx.cr, p);
+  fill_rect(x0, y0, x1, y1);
+  cairo_pattern_destroy(p);
+}
+
+// A small filled triangle pointing left, right, up or down (dx, dy: unit direction).
+void triangle(float cx, float cy, float dx, float dy, float g) {
+  cairo_t* cr = g_gfx.cr;
+  float px = -dy, py = dx;  // perpendicular
+  cairo_move_to(cr, cx - 5 * dx + 8 * px, cy - 5 * dy + 8 * py);
+  cairo_line_to(cr, cx + 5 * dx, cy + 5 * dy);
+  cairo_line_to(cr, cx - 5 * dx - 8 * px, cy - 5 * dy - 8 * py);
+  cairo_close_path(cr);
+  color_rgba(g, g, g, 1);
+  cairo_set_antialias(cr, CAIRO_ANTIALIAS_DEFAULT);
+  cairo_fill(cr);
+  cairo_set_antialias(cr, CAIRO_ANTIALIAS_NONE);
+}
+#endif
+
+void color(float g, float a = 1) { color_rgba(g, g, g, a); }
+
+void frame(float x0, float y0, float x1, float y1, float outer, float inner) {
+  color(outer);
+  stroke_rect(x0 + 0.5f, y0 + 0.5f, x1 - 0.5f, y1 - 0.5f);
+  color(inner);
+  stroke_rect(x0 + 3.5f, y0 + 3.5f, x1 - 3.5f, y1 - 3.5f);
+}
+
+bool init_gfx(ID3D11Device* dev) {
+  g_gfx.tried = true;
+  const char* sans = nullptr;
+  if (!init_backend(dev, &sans)) return false;
+  ID3D11Device1* dev1 = nullptr;
+  if (SUCCEEDED(dev->QueryInterface(__uuidof(ID3D11Device1), reinterpret_cast<void**>(&dev1)))) {
+    D3D_FEATURE_LEVEL fl = dev->GetFeatureLevel();
+    dev1->CreateDeviceContextState(0, &fl, 1, D3D11_SDK_VERSION, __uuidof(ID3D11Device1), nullptr, &g_gfx.state);
+    dev1->Release();
+  }
+  if (!g_gfx.state) return false;
+  // The game's option screens use a classical serif for captions and a plain sans for values:
+  // Times New Roman and Bahnschrift (Segoe UI where missing), from the system's own fonts.
+#ifdef _WIN32
+  const char* serif = "Times New Roman";
+#else
+  const char* serif = "Times New Roman, serif";
+#endif
+  g_gfx.title = text_format(serif, 40, Weight::Normal, Align::Trailing);
+  g_gfx.subtitle = text_format(serif, 25, Weight::Normal, Align::Trailing);
+  g_gfx.label = text_format(serif, 25, Weight::Normal, Align::Leading);
+  g_gfx.value = text_format(sans, 20, Weight::SemiBold, Align::Center);
+  g_gfx.small = text_format(sans, 14, Weight::SemiBold, Align::Trailing);
+  g_gfx.help = text_format(sans, 20, Weight::Normal, Align::Leading);
+  g_gfx.tab = text_format(sans, 17, Weight::SemiBold, Align::Center);
+  g_gfx.button = text_format(serif, 25, Weight::Normal, Align::Center);
+  g_gfx.dlg_title = text_format(serif, 34, Weight::Normal, Align::Leading);
+  g_gfx.body = text_format(sans, 19, Weight::Normal, Align::Leading);
+  if (g_gfx.body) wrap_at_top(g_gfx.body);
+  g_gfx.row = text_format(sans, 20, Weight::SemiBold, Align::Leading);
+  g_gfx.date = text_format(sans, 16, Weight::Normal, Align::Trailing);
+  g_gfx.key = text_format(sans, 18, Weight::SemiBold, Align::Center);
+  if (!g_gfx.title || !g_gfx.subtitle || !g_gfx.label || !g_gfx.value || !g_gfx.small || !g_gfx.help || !g_gfx.tab || !g_gfx.button ||
+      !g_gfx.dlg_title || !g_gfx.body || !g_gfx.row || !g_gfx.date || !g_gfx.key)
+    return false;
+  LOG_I("ui", "PC SETTINGS drawing ready (%s; fonts %s / %s)", kBackendName, serif, sans);
+  return true;
 }
 
 struct Snapshot {
@@ -1223,15 +1499,12 @@ struct Snapshot {
 };
 
 void draw(const Snapshot& s, u32 w, u32 h) {
-  ID2D1DeviceContext* dc = g_gfx.dc;
-  dc->SetTransform(D2D1::Matrix3x2F::Identity());
-  dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-  dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+  reset_transform();
   color(0);  // a page of its own, as the game's settings screens
-  dc->FillRectangle(D2D1::RectF(0, 0, float(w), float(h)), g_gfx.brush);
+  fill_rect(0, 0, float(w), float(h));
   if (s.closing) return;  // black while the install question behind it is answered
   Canvas c = canvas_for(int(w), int(h));
-  dc->SetTransform(D2D1::Matrix3x2F::Scale(c.scale, c.scale) * D2D1::Matrix3x2F::Translation(c.ox, c.oy));
+  set_canvas(c);
 
   // Title block (as SYSTEM / GAME SETTINGS) and the line under it.
   text("PC SETTINGS", g_gfx.title, 0, 34, 326, 76, 0.86f);
@@ -1245,7 +1518,7 @@ void draw(const Snapshot& s, u32 w, u32 h) {
     float x0 = kTabX[t], x1 = kTabX[t] + kTabW[t];
     if (t == s.page) selected_fill(x0, kTabY, x1, kTabY + kTabH);
     color(t == s.page ? 0.7f : 0.38f);
-    dc->DrawRectangle(D2D1::RectF(x0 + 0.5f, kTabY + 0.5f, x1 - 0.5f, kTabY + kTabH - 0.5f), g_gfx.brush, 1.0f);
+    stroke_rect(x0 + 0.5f, kTabY + 0.5f, x1 - 0.5f, kTabY + kTabH - 0.5f);
     text(kPages[t], g_gfx.tab, x0, kTabY, x1, kTabY + kTabH, t == s.page ? 0.9f : 0.5f);
   }
 
@@ -1274,9 +1547,9 @@ void draw(const Snapshot& s, u32 w, u32 h) {
       triangle(kArrowR, ym, 1, 0, 0.6f);
       float f = float((r.value - r.lo) / (r.hi - r.lo));
       color(0.3f);
-      dc->FillRectangle(D2D1::RectF(kBarL, ym - 5, kBarL + (kBarR - kBarL) * f, ym + 6), g_gfx.brush);
+      fill_rect(kBarL, ym - 5, kBarL + (kBarR - kBarL) * f, ym + 6);
       color(0.5f);
-      dc->DrawRectangle(D2D1::RectF(kBarL + 0.5f, ym - 5.5f, kBarR - 0.5f, ym + 5.5f), g_gfx.brush, 1.0f);
+      stroke_rect(kBarL + 0.5f, ym - 5.5f, kBarR - 0.5f, ym + 5.5f);
     } else if (bind) {
       text(r.tag, g_gfx.small, divider + 4, y0, kSlotX[0] - 10, y1, 0.55f);
       for (int k = 0; k < 2; ++k) {
@@ -1284,7 +1557,7 @@ void draw(const Snapshot& s, u32 w, u32 h) {
         bool on = focused && s.slot == k;
         if (on) selected_fill(x0 + 1, y0 + 5, x1 - 1, y1 - 5);
         color(on ? 0.75f : 0.35f);
-        dc->DrawRectangle(D2D1::RectF(x0 + 0.5f, y0 + 5.5f, x1 - 0.5f, y1 - 5.5f), g_gfx.brush, 1.0f);
+        stroke_rect(x0 + 0.5f, y0 + 5.5f, x1 - 0.5f, y1 - 5.5f);
         bool waiting = on && s.capturing;
         std::string t = waiting ? "PRESS A KEY" : r.slots[k].empty() ? "-" : r.slots[k];
         text(t, g_gfx.value, x0, y0, x1, y1, r.slots[k].empty() && !waiting ? 0.4f : 0.88f);
@@ -1316,32 +1589,16 @@ void draw(const Snapshot& s, u32 w, u32 h) {
   text(help, g_gfx.help, 96, 640, kW - 40, 675, 0.9f);
 }
 
-// UTF-8 text (save titles and details carry full-width characters).
-std::wstring wide(const std::string& s) {
-  if (s.empty()) return {};
-  int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
-  std::wstring w(size_t(n), L'\0');
-  MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), w.data(), n);
-  return w;
-}
-void wtext(const std::wstring& w, IDWriteTextFormat* f, const Box& b, float g) {
-  color(g);
-  g_gfx.dc->DrawText(w.c_str(), UINT32(w.size()), f, D2D1::RectF(b.x0, b.y0, b.x1, b.y1), g_gfx.brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
-}
-
 void draw_dialog(const DialogView& v, u32 w, u32 h) {
-  ID2D1DeviceContext* dc = g_gfx.dc;
-  dc->SetTransform(D2D1::Matrix3x2F::Identity());
-  dc->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-  dc->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-  g_gfx.brush->SetColor(D2D1::ColorF(0, 0, 0, 0.6f));  // the game, dimmed, behind
-  dc->FillRectangle(D2D1::RectF(0, 0, float(w), float(h)), g_gfx.brush);
+  reset_transform();
+  color_rgba(0, 0, 0, 0.6f);  // the game, dimmed, behind
+  fill_rect(0, 0, float(w), float(h));
   Canvas c = canvas_for(int(w), int(h));
-  dc->SetTransform(D2D1::Matrix3x2F::Scale(c.scale, c.scale) * D2D1::Matrix3x2F::Translation(c.ox, c.oy));
+  set_canvas(c);
   DialogLayout L = dialog_layout(v);
   const Box& p = L.panel;
-  g_gfx.brush->SetColor(D2D1::ColorF(0.035f, 0.04f, 0.05f, 0.97f));
-  dc->FillRectangle(D2D1::RectF(p.x0, p.y0, p.x1, p.y1), g_gfx.brush);
+  color_rgba(0.035f, 0.04f, 0.05f, 0.97f);
+  fill_rect(p.x0, p.y0, p.x1, p.y1);
   frame(p.x0, p.y0, p.x1, p.y1, 0.55f, 0.28f);
   wtext(wide(v.heading), g_gfx.dlg_title, L.heading, 0.86f);
   line(L.heading.x0, L.rule_y + 0.5f, L.heading.x1, L.rule_y + 0.5f, 0.62f);
@@ -1377,7 +1634,7 @@ void draw_dialog(const DialogView& v, u32 w, u32 h) {
         bool on = int(i) == v.key;
         if (on) selected_fill(b.x0 + 1, b.y0 + 1, b.x1 - 1, b.y1 - 1);
         color(on ? 0.75f : 0.35f);
-        dc->DrawRectangle(D2D1::RectF(b.x0 + 0.5f, b.y0 + 0.5f, b.x1 - 0.5f, b.y1 - 0.5f), g_gfx.brush, 1.0f);
+        stroke_rect(b.x0 + 0.5f, b.y0 + 0.5f, b.x1 - 0.5f, b.y1 - 0.5f);
         std::wstring label = v.keys[i] == u' ' ? L"SPACE" : std::wstring(1, wchar_t(v.keys[i]));
         wtext(label, g_gfx.key, b, on ? 0.95f : 0.8f);
       }
@@ -1403,7 +1660,7 @@ void render(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Texture2D* backbu
   if (!screen_up() || !backbuffer) return;
   if (!g_gfx.tried) {
     g_gfx.ok = init_gfx(dev);
-    if (!g_gfx.ok) LOG_W("ui", "PC SETTINGS cannot be drawn (Direct2D/DirectWrite unavailable)");
+    if (!g_gfx.ok) LOG_W("ui", "PC SETTINGS cannot be drawn (%s unavailable)", kBackendName);
   }
   if (!g_gfx.ok) return;
   Snapshot s;
@@ -1431,6 +1688,7 @@ void render(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Texture2D* backbu
   if (FAILED(ctx->QueryInterface(__uuidof(ID3D11DeviceContext1), reinterpret_cast<void**>(&ctx1)))) return;
   ID3DDeviceContextState* prev = nullptr;
   ctx1->SwapDeviceContextState(g_gfx.state, &prev);
+#ifdef _WIN32
   IDXGISurface* surface = nullptr;
   ID2D1Bitmap1* target = nullptr;
   if (SUCCEEDED(backbuffer->QueryInterface(__uuidof(IDXGISurface), reinterpret_cast<void**>(&surface)))) {
@@ -1448,6 +1706,17 @@ void render(ID3D11Device* dev, ID3D11DeviceContext* ctx, ID3D11Texture2D* backbu
     }
     surface->Release();
   }
+#else
+  if (image_for(dev, w, h)) {
+    cairo_save(g_gfx.cr);
+    cairo_set_operator(g_gfx.cr, CAIRO_OPERATOR_CLEAR);
+    cairo_paint(g_gfx.cr);
+    cairo_restore(g_gfx.cr);
+    if (page) draw(s, w, h);
+    if (dialog) draw_dialog(dv, w, h);
+    composite(ctx, gpu::device().backbuffer_rtv);
+  }
+#endif
   ctx1->SwapDeviceContextState(prev, nullptr);
   if (prev) prev->Release();
   ctx1->Release();

@@ -1,12 +1,13 @@
 #include "common/crypto.h"
 
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-#include <bcrypt.h>
-
 #include <cstdio>
 #include <fstream>
 #include <stdexcept>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <bcrypt.h>
 
 namespace acfa::crypto {
 namespace {
@@ -56,3 +57,47 @@ std::string sha256_file_hex(const std::string& path) {
 }
 
 }  // namespace acfa::crypto
+
+#else
+#include <openssl/evp.h>
+
+#include <memory>
+
+namespace acfa::crypto {
+namespace {
+
+void check(int ok, const char* what) {
+  if (!ok) throw std::runtime_error(strprintf("OpenSSL %s failed", what));
+}
+
+template <size_t N>
+std::array<u8, N> hash_with(const EVP_MD* md, const void* data, size_t len) {
+  std::array<u8, N> out{};
+  check(EVP_Digest(data, len, out.data(), nullptr, md, nullptr), "hash");
+  return out;
+}
+
+}  // namespace
+
+std::array<u8, 20> sha1(const void* data, size_t len) { return hash_with<20>(EVP_sha1(), data, len); }
+std::array<u8, 32> sha256(const void* data, size_t len) { return hash_with<32>(EVP_sha256(), data, len); }
+
+std::string sha256_file_hex(const std::string& path) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f) throw std::runtime_error("cannot open " + path);
+  std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+  EVP_MD_CTX* h = ctx.get();
+  check(h && EVP_DigestInit_ex(h, EVP_sha256(), nullptr), "init sha256");
+  std::vector<char> buf(1 << 20);
+  while (f) {
+    f.read(buf.data(), (std::streamsize)buf.size());
+    std::streamsize n = f.gcount();
+    if (n > 0) check(EVP_DigestUpdate(h, buf.data(), size_t(n)), "hash data");
+  }
+  u8 out[32];
+  check(EVP_DigestFinal_ex(h, out, nullptr), "finish hash");
+  return hex(out, 32);
+}
+
+}  // namespace acfa::crypto
+#endif

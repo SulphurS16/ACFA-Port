@@ -2,8 +2,17 @@
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#ifndef _WIN32
+#include <dlfcn.h>
+#include <sched.h>
+#include <signal.h>
+#include <ucontext.h>
+#endif
 
 #include <algorithm>
+#include <chrono>
+#include <cstdlib>
+#include <cstring>
 #include <mutex>
 
 #include "common/file.h"
@@ -35,9 +44,10 @@ void notify_slow() {
 u32 host_processors() {
   static std::atomic<u32> count{0};
   static std::atomic<u64> next_ms{0};
-  u64 now = GetTickCount64();
+  u64 now = u64(std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
   if (now >= next_ms.load(std::memory_order_relaxed)) {
     next_ms.store(now + 1000, std::memory_order_relaxed);
+#ifdef _WIN32
     DWORD_PTR mask = 0, sys = 0;
     u32 n = GetProcessAffinityMask(GetCurrentProcess(), &mask, &sys) ? u32(__builtin_popcountll(u64(mask))) : 0;
     if (!n) {
@@ -45,6 +55,10 @@ u32 host_processors() {
       GetSystemInfo(&si);
       n = si.dwNumberOfProcessors;
     }
+#else
+    cpu_set_t set;
+    u32 n = sched_getaffinity(0, sizeof set, &set) == 0 ? u32(CPU_COUNT(&set)) : u32(sysconf(_SC_NPROCESSORS_ONLN));
+#endif
     count.store(n ? n : 1, std::memory_order_relaxed);
   }
   return count.load(std::memory_order_relaxed);
@@ -158,24 +172,11 @@ std::string thread_desc() {
   return t ? acfa::strprintf("thread 0x%x '%s'", t->id, t->name.c_str()) : std::string("non-guest thread");
 }
 
-LONG CALLBACK fault_handler(PEXCEPTION_POINTERS ep) {
-  DWORD code = ep->ExceptionRecord->ExceptionCode;
-  if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION && code != EXCEPTION_STACK_OVERFLOW &&
-      code != EXCEPTION_INT_DIVIDE_BY_ZERO && code != EXCEPTION_PRIV_INSTRUCTION)
-    return EXCEPTION_CONTINUE_SEARCH;
-  uintptr_t rip = uintptr_t(ep->ContextRecord->Rip);
-  std::string s = acfa::strprintf("host exception 0x%08lx at rip %p in %s", code, (void*)rip, thread_desc().c_str());
-  HMODULE mod = nullptr;  // module-relative address for symbolization (llvm-symbolizer --obj=<module> 0x...)
-  char mod_name[MAX_PATH] = "?";
-  if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                         reinterpret_cast<LPCSTR>(rip), &mod) && mod) {
-    GetModuleFileNameA(mod, mod_name, sizeof mod_name);
-    const char* base = std::strrchr(mod_name, '\\');
-    s += acfa::strprintf(" (%s+0x%llx)", base ? base + 1 : mod_name, (unsigned long long)(rip - uintptr_t(mod)));
-  }
-  if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2) {
-    uintptr_t a = uintptr_t(ep->ExceptionRecord->ExceptionInformation[1]);
-    const char* kind = ep->ExceptionRecord->ExceptionInformation[0] == 1 ? "write" : "read";
+// The rest of a crash report after its first line: the address the access touched, the
+// recompiled function that was running and the guest thread's state.
+void report_fault(std::string s, uintptr_t rip, bool access, uintptr_t a, bool write) {
+  if (access) {
+    const char* kind = write ? "write" : "read";
     uintptr_t b = uintptr_t(PPU_MEM_BASE);
     if (a >= b && a < b + 0x100000000ull) {
       u32 ga = u32(a - b);
@@ -206,6 +207,43 @@ LONG CALLBACK fault_handler(PEXCEPTION_POINTERS ep) {
   fatal(s);
 }
 
+#ifdef _WIN32
+LONG CALLBACK fault_handler(PEXCEPTION_POINTERS ep) {
+  DWORD code = ep->ExceptionRecord->ExceptionCode;
+  if (code != EXCEPTION_ACCESS_VIOLATION && code != EXCEPTION_ILLEGAL_INSTRUCTION && code != EXCEPTION_STACK_OVERFLOW &&
+      code != EXCEPTION_INT_DIVIDE_BY_ZERO && code != EXCEPTION_PRIV_INSTRUCTION)
+    return EXCEPTION_CONTINUE_SEARCH;
+  uintptr_t rip = uintptr_t(ep->ContextRecord->Rip);
+  std::string s = acfa::strprintf("host exception 0x%08lx at rip %p in %s", code, (void*)rip, thread_desc().c_str());
+  HMODULE mod = nullptr;  // module-relative address for symbolization (llvm-symbolizer --obj=<module> 0x...)
+  char mod_name[MAX_PATH] = "?";
+  if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                         reinterpret_cast<LPCSTR>(rip), &mod) && mod) {
+    GetModuleFileNameA(mod, mod_name, sizeof mod_name);
+    const char* base = std::strrchr(mod_name, '\\');
+    s += acfa::strprintf(" (%s+0x%llx)", base ? base + 1 : mod_name, (unsigned long long)(rip - uintptr_t(mod)));
+  }
+  bool access = code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2;
+  report_fault(s, rip, access, access ? uintptr_t(ep->ExceptionRecord->ExceptionInformation[1]) : 0,
+               access && ep->ExceptionRecord->ExceptionInformation[0] == 1);
+  return EXCEPTION_CONTINUE_SEARCH;
+}
+#else
+void fault_handler(int sig, siginfo_t* si, void* uc) {
+  const mcontext_t& m = static_cast<ucontext_t*>(uc)->uc_mcontext;
+  uintptr_t rip = uintptr_t(m.gregs[REG_RIP]);
+  std::string s = acfa::strprintf("host signal %d (%s) at rip %p in %s", sig, strsignal(sig), (void*)rip, thread_desc().c_str());
+  Dl_info info{};  // module-relative address for symbolization (llvm-symbolizer --obj=<module> 0x...)
+  if (dladdr(reinterpret_cast<void*>(rip), &info) && info.dli_fbase) {
+    const char* base = info.dli_fname ? std::strrchr(info.dli_fname, '/') : nullptr;
+    s += acfa::strprintf(" (%s+0x%llx)", base ? base + 1 : info.dli_fname ? info.dli_fname : "?",
+                         (unsigned long long)(rip - uintptr_t(info.dli_fbase)));
+  }
+  bool access = sig == SIGSEGV || sig == SIGBUS;
+  report_fault(s, rip, access, uintptr_t(si->si_addr), access && (m.gregs[REG_ERR] & 2));  // page fault error code: bit 1 write
+}
+#endif
+
 }  // namespace
 
 void ppu_runtime_init() {
@@ -221,7 +259,11 @@ void ppu_runtime_init() {
   g_tab_base = lo;
   g_tab_end = hi + 4;
   size_t n = (g_tab_end - g_tab_base) / 4;
+#ifdef _WIN32
   g_tab = static_cast<ppu::Fn*>(VirtualAlloc(nullptr, n * sizeof(ppu::Fn), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+#else
+  g_tab = static_cast<ppu::Fn*>(std::calloc(n, sizeof(ppu::Fn)));  // large: mapped zero pages, filled on use
+#endif
   if (!g_tab) fatal("cannot allocate function table");
   g_host_sorted.reserve(ppu::g_func_count);
   for (size_t i = 0; i < ppu::g_func_count; ++i) {
@@ -286,7 +328,17 @@ void dump_hle_stats() {
   LOG_I("hle", "%s", s.c_str());
 }
 
+#ifdef _WIN32
 void install_fault_handler() { AddVectoredExceptionHandler(1, fault_handler); }
+#else
+void install_fault_handler() {
+  struct sigaction sa{};
+  sa.sa_sigaction = fault_handler;
+  sa.sa_flags = SA_SIGINFO | SA_ONSTACK;
+  sigemptyset(&sa.sa_mask);
+  for (int sig : {SIGSEGV, SIGBUS, SIGILL, SIGFPE}) sigaction(sig, &sa, nullptr);
+}
+#endif
 
 }  // namespace rt
 

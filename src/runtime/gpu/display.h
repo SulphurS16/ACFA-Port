@@ -16,6 +16,7 @@
 #include "common/bytes.h"
 
 struct IDXGISwapChain1;
+struct DXGI_OUTPUT_DESC;
 
 namespace rt::gpu::display {
 
@@ -37,6 +38,8 @@ u32 present_flags();
 void set_exclusive(bool on);
 // Refresh rate of the output the window is on (Hz, as Windows reports it; 0 before the first frame).
 u32 refresh_hz();
+// The current refresh rate of an output (Hz; 0 when unknown).
+u32 output_refresh_hz(const DXGI_OUTPUT_DESC& od);
 // Display modes of the output the window is on (resolution and refresh rate, rounded to whole Hz),
 // largest first; empty before the first frame.
 struct Mode {

@@ -37,6 +37,10 @@
 #include "runtime/rsx/rsx_internal.h"
 #include "runtime/settings.h"
 
+#ifndef _WIN32
+constexpr int D3D11_FILTER_REDUCTION_TYPE_STANDARD = 0;  // DXVK's d3d11.h has the D3D 11.0 filter macros
+#endif
+
 namespace rt::gpu {
 std::atomic<int> g_capture_requests{0};
 std::atomic<u32> g_capture_index{0};

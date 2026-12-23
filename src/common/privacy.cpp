@@ -1,14 +1,20 @@
 #include "common/privacy.h"
 
-#define WIN32_LEAN_AND_MEAN
-#include <windows.h>
-
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <vector>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#endif
 
 namespace acfa {
 namespace {
+
+#ifdef _WIN32
+constexpr const char* kProfileToken = "%USERPROFILE%";
 
 std::string env_utf8(const wchar_t* name) {
   wchar_t buf[1024];
@@ -19,6 +25,20 @@ std::string env_utf8(const wchar_t* name) {
   WideCharToMultiByte(CP_UTF8, 0, buf, int(n), s.data(), len, nullptr, nullptr);
   return s;
 }
+
+std::string profile_dir() { return env_utf8(L"USERPROFILE"); }
+std::string user_name() { return env_utf8(L"USERNAME"); }
+#else
+constexpr const char* kProfileToken = "~";
+
+std::string env(const char* name) {
+  const char* v = std::getenv(name);
+  return v ? v : "";
+}
+
+std::string profile_dir() { return env("HOME"); }
+std::string user_name() { return env("USER"); }
+#endif
 
 std::string lower(std::string s) {
   for (char& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
@@ -33,14 +53,14 @@ struct Patterns {
 const Patterns& patterns() {
   static const Patterns p = [] {
     Patterns r;
-    std::string profile = env_utf8(L"USERPROFILE");
+    std::string profile = profile_dir();
     while (!profile.empty() && (profile.back() == '\\' || profile.back() == '/')) profile.pop_back();
     if (profile.size() > 3) {
       std::string back = lower(profile), fwd = back;
       std::replace(fwd.begin(), fwd.end(), '\\', '/');
       r.profiles = {back, fwd};
     }
-    r.user = lower(env_utf8(L"USERNAME"));
+    r.user = lower(user_name());
     if (r.user.size() < 2) r.user.clear();  // a one-letter name would blank out ordinary text
     return r;
   }();
@@ -62,7 +82,7 @@ std::string redact_personal(const std::string& text) {
     bool done = false;
     for (const std::string& pat : p.profiles) {
       if (low.compare(i, pat.size(), pat) == 0) {
-        out += "%USERPROFILE%";
+        out += kProfileToken;
         i += pat.size();
         done = true;
         break;

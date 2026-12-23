@@ -22,14 +22,15 @@ u64 system_time_us() {
   return (d / u64(f.QuadPart)) * 1000000ull + (d % u64(f.QuadPart)) * 1000000ull / u64(f.QuadPart);
 }
 
-// High-resolution sleep (sys_timer_usleep): waitable timer per thread.
+// High-resolution sleep (sys_timer_usleep): waitable timer per thread on Windows.
 void sleep_us(u64 us) {
   note_block();
-  thread_local HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
   if (!us) {
     SwitchToThread();
     return;
   }
+#ifdef _WIN32
+  thread_local HANDLE timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
   if (!timer) {
     Sleep(DWORD((us + 999) / 1000));
     return;
@@ -38,6 +39,11 @@ void sleep_us(u64 us) {
   due.QuadPart = -s64(us * 10);  // 100 ns units, relative
   SetWaitableTimer(timer, &due, 0, nullptr, nullptr, FALSE);
   WaitForSingleObject(timer, INFINITE);
+#else
+  timespec t{time_t(us / 1000000), long(us % 1000000) * 1000};
+  while (clock_nanosleep(CLOCK_MONOTONIC, 0, &t, &t) == EINTR) {
+  }
+#endif
 }
 
 namespace {

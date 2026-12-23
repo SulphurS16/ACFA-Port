@@ -1,4 +1,5 @@
-// Host audio output (WASAPI shared mode, 48 kHz float stereo with OS-side conversion).
+// Host audio output (Windows: WASAPI shared mode; Linux: SDL3), 48 kHz float stereo with OS-side
+// conversion.
 #pragma once
 #include "common/bytes.h"
 

@@ -3,12 +3,16 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <dxgi1_5.h>
+#ifndef _WIN32
+#include <wsi/native_sdl3.h>
+#endif
 
 #include <immintrin.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <mutex>
 #include <vector>
 
@@ -118,9 +122,7 @@ void update_output(IDXGISwapChain1* swap) {
   if (FAILED(swap->GetContainingOutput(&out)) || !out) return;
   DXGI_OUTPUT_DESC od{};
   out->GetDesc(&od);
-  DEVMODEW dm{};
-  dm.dmSize = sizeof dm;
-  u32 hz = EnumDisplaySettingsW(od.DeviceName, ENUM_CURRENT_SETTINGS, &dm) ? dm.dmDisplayFrequency : 0;
+  u32 hz = output_refresh_hz(od);
   {
     std::lock_guard lk(g_mu);
     if (g_output && g_output_name == od.DeviceName && g_refresh == hz) {
@@ -140,7 +142,11 @@ void update_output(IDXGISwapChain1* swap) {
     g_div_fps = fps;
   }
   char name[64];
+#ifdef _WIN32
   WideCharToMultiByte(CP_UTF8, 0, od.DeviceName, -1, name, sizeof name, nullptr, nullptr);
+#else
+  std::snprintf(name, sizeof name, "%ls", od.DeviceName);
+#endif
   if (div)
     LOG_I("display", "output %s at %u Hz, target %.0f fps: the game's vblank follows every %u%s display vblank (%.2f Hz)", name, hz,
           fps, div, div == 1 ? "" : div == 2 ? "nd" : div == 3 ? "rd" : "th", double(hz) / div);
@@ -223,6 +229,17 @@ void set_exclusive(bool on) { g_exclusive = on; }
 u32 refresh_hz() {
   std::lock_guard lk(g_mu);
   return g_refresh;
+}
+
+u32 output_refresh_hz(const DXGI_OUTPUT_DESC& od) {
+#ifdef _WIN32
+  DEVMODEW dm{};
+  dm.dmSize = sizeof dm;
+  return EnumDisplaySettingsW(od.DeviceName, ENUM_CURRENT_SETTINGS, &dm) ? dm.dmDisplayFrequency : 0;
+#else
+  const SDL_DisplayMode* m = SDL_GetCurrentDisplayMode(dxvk::wsi::fromHmonitor(od.Monitor));
+  return m ? u32(std::lround(m->refresh_rate)) : 0;
+#endif
 }
 
 std::vector<Mode> modes() {
