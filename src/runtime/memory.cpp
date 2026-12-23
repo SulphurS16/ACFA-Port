@@ -1,7 +1,20 @@
 #include "runtime/memory.h"
 
+#ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <linux/fs.h>
+#include <linux/userfaultfd.h>
+#include <sys/ioctl.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstring>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -93,6 +106,7 @@ u8* base() { return reinterpret_cast<u8*>(PPU_MEM_BASE); }
 
 bool g_write_watch = false;
 
+#ifdef _WIN32
 bool init() {
   // Write tracking lets the renderer notice changed textures without hashing them every frame.
   void* p = VirtualAlloc(base(), 0x100000000ull, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_NOACCESS);
@@ -122,11 +136,69 @@ bool take_written_pages(u32 begin, u32 size, std::vector<u32>& out) {
   return true;
 }
 
+#else
+// Linux: write tracking through userfaultfd's asynchronous write protection and the PAGEMAP_SCAN
+// ioctl, the kernel's documented dirty tracking (Documentation/admin-guide/mm/pagemap.rst).
+int g_pagemap = -1;
+
+bool watch_writes() {
+  // The userfaultfd stays open: closing it would end the registration.
+  int uffd = int(syscall(SYS_userfaultfd, O_CLOEXEC | UFFD_USER_MODE_ONLY));
+  if (uffd < 0) return false;
+  uffdio_api api{UFFD_API, UFFD_FEATURE_WP_ASYNC | UFFD_FEATURE_WP_UNPOPULATED, 0};
+  uffdio_register reg{{u64(base()), 0x100000000ull}, UFFDIO_REGISTER_MODE_WP, 0};
+  uffdio_writeprotect wp{{u64(base()), 0x100000000ull}, UFFDIO_WRITEPROTECT_MODE_WP};
+  if (ioctl(uffd, UFFDIO_API, &api) != 0 || ioctl(uffd, UFFDIO_REGISTER, &reg) != 0 || ioctl(uffd, UFFDIO_WRITEPROTECT, &wp) != 0)
+    return false;
+  g_pagemap = open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+  return g_pagemap >= 0;
+}
+
+bool init() {
+  void* p = mmap(base(), 0x100000000ull, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+  if (p != base()) {
+    LOG_E("vm", "cannot reserve guest address space at %p (%s)", (void*)base(), std::strerror(errno));
+    return false;
+  }
+  // 4 KiB pages as on Windows: written pages are reported one by one, not per transparent huge page.
+  madvise(base(), 0x100000000ull, MADV_NOHUGEPAGE);
+  g_write_watch = watch_writes();
+  if (!g_write_watch) LOG_W("vm", "guest write tracking unavailable (%s); textures are re-checked by hashing", std::strerror(errno));
+  return true;
+}
+
+bool take_written_pages(u32 begin, u32 size, std::vector<u32>& out) {
+  if (!g_write_watch) return false;
+  static page_region regions[256];
+  pm_scan_arg arg{};
+  arg.size = sizeof arg;
+  arg.flags = PM_SCAN_WP_MATCHING | PM_SCAN_CHECK_WPASYNC;  // report written pages and protect them again
+  arg.start = u64(base()) + begin;
+  arg.end = arg.start + size;
+  arg.vec = u64(regions);
+  arg.vec_len = sizeof regions / sizeof regions[0];
+  arg.category_mask = arg.return_mask = PAGE_IS_WRITTEN;
+  while (arg.start < arg.end) {  // a full output array ends the walk early: continue where it stopped
+    long n = ioctl(g_pagemap, PAGEMAP_SCAN, &arg);
+    if (n < 0) return false;
+    for (long i = 0; i < n; ++i)
+      for (u64 a = regions[i].start; a < regions[i].end; a += 0x1000) out.push_back(u32(a - u64(base())));
+    arg.start = arg.walk_end;
+  }
+  return true;
+}
+#endif
+
 void commit(u32 addr, u32 size) {
   if (!size) return;
   u64 a = addr & ~0xfffull, e = (u64(addr) + size + 0xfff) & ~0xfffull;
+#ifdef _WIN32
   if (!VirtualAlloc(base() + a, size_t(e - a), MEM_COMMIT, PAGE_READWRITE))
     fatal(acfa::strprintf("guest commit failed at 0x%08x size 0x%x (error %lu)", addr, size, GetLastError()));
+#else
+  if (mprotect(base() + a, size_t(e - a), PROT_READ | PROT_WRITE) != 0)
+    fatal(acfa::strprintf("guest commit failed at 0x%08x size 0x%x (%s)", addr, size, std::strerror(errno)));
+#endif
   mark_pages(a >> 12, e >> 12, true);
 }
 
@@ -135,7 +207,12 @@ void decommit(u32 addr, u32 size) {
   u64 a = (u64(addr) + 0xfff) & ~0xfffull, e = (u64(addr) + size) & ~0xfffull;
   if (e <= a) return;
   mark_pages(a >> 12, e >> 12, false);  // before the pages go: a check never finds them committed
+#ifdef _WIN32
   VirtualFree(base() + a, size_t(e - a), MEM_DECOMMIT);
+#else
+  madvise(base() + a, size_t(e - a), MADV_DONTNEED);  // zero when committed again, as after MEM_DECOMMIT
+  mprotect(base() + a, size_t(e - a), PROT_NONE);
+#endif
 }
 
 bool committed(u32 addr, u32 size) {

@@ -45,7 +45,7 @@ void log_write(Level l, const char* chan, const std::string& text) {
   const std::string msg = acfa::redact_personal(text);  // logs are shared as they are
   double t = log_time();
   char head[96];
-  std::snprintf(head, sizeof head, "[%9.4f %s %5lu %s] ", t, name(l), GetCurrentThreadId() % 100000, chan);
+  std::snprintf(head, sizeof head, "[%9.4f %s %5lu %s] ", t, name(l), (unsigned long)(GetCurrentThreadId() % 100000), chan);
   std::lock_guard lk(g_mu);
   if (g_file) {
     std::fputs(head, g_file);

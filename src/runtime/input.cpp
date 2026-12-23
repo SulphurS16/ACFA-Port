@@ -19,7 +19,9 @@ std::atomic<s32> g_wheel{0};
 std::atomic<u32> g_mouse_buttons{0};
 std::atomic<u32> g_mouse_taps{0};       // buttons that went down since then
 std::atomic<bool> g_captured{false};
+#ifdef _WIN32
 s32 g_abs_x = -1, g_abs_y = -1;  // last absolute position (remote desktop, tablets)
+#endif
 
 void set_key(u32 vk, bool down) {
   g_keys[vk] = down;
@@ -42,6 +44,7 @@ void input_focus(bool focused) {
 }
 void input_mouse_raw(u16 flags, s32 x, s32 y, u16 bf, u16 bd) {
   if (!g_captured || input_isolated()) return;
+#ifdef _WIN32
   if (flags & MOUSE_MOVE_ABSOLUTE) {
     // Normalized 0..65535 over the (virtual) screen: the difference, in screen pixels.
     bool virt = flags & MOUSE_VIRTUAL_DESKTOP;
@@ -53,7 +56,9 @@ void input_mouse_raw(u16 flags, s32 x, s32 y, u16 bf, u16 bd) {
     }
     g_abs_x = px;
     g_abs_y = py;
-  } else {
+  } else
+#endif
+  {
     g_mouse_dx += x;
     g_mouse_dy += y;
   }
@@ -71,7 +76,9 @@ void input_mouse_capture(bool captured) {
   g_captured = captured;
   g_mouse_buttons = 0;
   g_mouse_taps = 0;
+#ifdef _WIN32
   g_abs_x = g_abs_y = -1;
+#endif
   LOG_I("input", "mouse %s", captured ? "captured (F1 releases it)" : "released");
 }
 }  // namespace gpu

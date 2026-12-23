@@ -2,7 +2,12 @@
 //   acfa [--data <dir>] [--user <dir>] [--disc <dir>] [--flash <dir>] [--seconds N] [--fps N|display|uncapped] ...; options below
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#ifdef _WIN32
 #include <psapi.h>
+#else
+#include <sched.h>
+#include <sys/resource.h>
+#endif
 
 #include <algorithm>
 #include <atomic>
@@ -77,6 +82,55 @@ void prune_runs(const fs::path& runs, unsigned keep) {
     fs::remove_all(dirs[i], ec);
   }
 }
+
+// CPU time of the whole machine (idle and in all) and of this process, in one unit, and this
+// process's page faults and working set: the performance log lines.
+struct HostUsage {
+  u64 idle = 0, total = 0, ours = 0;
+  u64 page_faults = 0, working_set = 0;
+};
+
+#ifdef _WIN32
+HostUsage host_usage() {
+  HostUsage u;
+  PROCESS_MEMORY_COUNTERS pmc{};
+  GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc);
+  u.page_faults = pmc.PageFaultCount;
+  u.working_set = pmc.WorkingSetSize;
+  auto ft = [](const FILETIME& t) { return (u64(t.dwHighDateTime) << 32) | t.dwLowDateTime; };
+  FILETIME si, sk, su, pc, pe, pk, pu;
+  GetSystemTimes(&si, &sk, &su);
+  GetProcessTimes(GetCurrentProcess(), &pc, &pe, &pk, &pu);
+  u.idle = ft(si);
+  u.total = ft(sk) + ft(su);  // kernel time includes idle
+  u.ours = ft(pk) + ft(pu);
+  return u;
+}
+#else
+HostUsage host_usage() {
+  HostUsage u;
+  rusage ru{};
+  getrusage(RUSAGE_SELF, &ru);
+  u.page_faults = u64(ru.ru_minflt + ru.ru_majflt);
+  if (std::ifstream f("/proc/self/statm"); f) {
+    u64 pages = 0, resident = 0;
+    f >> pages >> resident;
+    u.working_set = resident * u64(sysconf(_SC_PAGESIZE));
+  }
+  // The first line of /proc/stat: user nice system idle iowait irq softirq steal, in clock ticks.
+  if (std::ifstream f("/proc/stat"); f) {
+    std::string cpu;
+    u64 v[8] = {};
+    f >> cpu;
+    for (u64& x : v) f >> x;
+    for (u64 x : v) u.total += x;
+    u.idle = v[3] + v[4];
+  }
+  u64 us = u64(ru.ru_utime.tv_sec + ru.ru_stime.tv_sec) * 1000000 + u64(ru.ru_utime.tv_usec + ru.ru_stime.tv_usec);
+  u.ours = us * u64(sysconf(_SC_CLK_TCK)) / 1000000;
+  return u;
+}
+#endif
 
 }  // namespace
 
@@ -186,10 +240,21 @@ int main(int argc, char** argv) {
   LOG_I("main", "ARMORED CORE for Answer PC port %s", ACFA_VERSION);
   LOG_I("main", "run dir %s", c.run_dir.c_str());
   if (c.affinity) {  // --affinity MASK (hex): fewer logical CPUs, to estimate smaller machines
-    if (SetProcessAffinityMask(GetCurrentProcess(), DWORD_PTR(c.affinity)))
+#ifdef _WIN32
+    bool applied = SetProcessAffinityMask(GetCurrentProcess(), DWORD_PTR(c.affinity));
+    unsigned long error = applied ? 0 : GetLastError();
+#else
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int i = 0; i < 64; ++i)
+      if (c.affinity >> i & 1) CPU_SET(i, &set);
+    bool applied = sched_setaffinity(0, sizeof set, &set) == 0;
+    unsigned long error = applied ? 0 : (unsigned long)errno;
+#endif
+    if (applied)
       LOG_I("main", "--affinity: limited to logical CPUs 0x%llx (%d of them)", c.affinity, __builtin_popcountll(c.affinity));
     else
-      LOG_W("main", "--affinity 0x%llx not applied (error %lu)", c.affinity, GetLastError());
+      LOG_W("main", "--affinity 0x%llx not applied (error %lu)", c.affinity, error);
   }
   if (c.warm_shaders) {  // pipeline step: shader cache from the manifest, no game run
     gpu::WarmResult w = gpu::warm_shaders(shader_manifest, c.disc_root, c.prepared);
@@ -210,8 +275,15 @@ int main(int argc, char** argv) {
   // the game's threads run when they become ready. Off by default: it takes CPU time from other
   // programs while the game runs.
   if (!c.priority.empty()) {
+#ifdef _WIN32
     DWORD cls = c.priority == "high" ? HIGH_PRIORITY_CLASS : c.priority == "above-normal" ? ABOVE_NORMAL_PRIORITY_CLASS : 0;
-    if (cls && SetPriorityClass(GetCurrentProcess(), cls))
+    bool applied = cls && SetPriorityClass(GetCurrentProcess(), cls);
+#else
+    // Raising a process's priority needs CAP_SYS_NICE or an RLIMIT_NICE that allows it.
+    int nice = c.priority == "high" ? -10 : c.priority == "above-normal" ? -5 : 0;
+    bool applied = nice && setpriority(PRIO_PROCESS, 0, nice) == 0;
+#endif
+    if (applied)
       LOG_I("main", "process priority: %s", c.priority.c_str());
     else
       LOG_W("main", "--priority %s not applied (use above-normal or high)", c.priority.c_str());
@@ -244,6 +316,9 @@ int main(int argc, char** argv) {
     return 1;
   }
   lv2_init();
+#ifndef _WIN32
+  setenv("DXVK_WSI_DRIVER", "SDL3", 0);  // DXVK native presents to the SDL window (window_sdl.cpp)
+#endif
   if (!c.headless) gpu::window_dpi_aware();
   if (!c.headless && !gpu::window_create("ARMORED CORE for Answer", c.window_w, c.window_h, true)) {
     LOG_E("main", "window creation failed; running without presentation");
@@ -293,27 +368,22 @@ int main(int argc, char** argv) {
       if (now - last_fps_at >= 5) {  // displayed frame rate, for performance tracking
         u64 f = rsx::flips();
         std::string busy = "-";
-        PROCESS_MEMORY_COUNTERS pmc{};
-        GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof pmc);
+        HostUsage hu = host_usage();
         static u64 last_faults = 0;
         // Machine-wide CPU use next to ours: load from other programs shows up in measurements.
-        auto ft = [](const FILETIME& t) { return (u64(t.dwHighDateTime) << 32) | t.dwLowDateTime; };
-        FILETIME si, sk, su, pc, pe, pk, pu;
-        GetSystemTimes(&si, &sk, &su);
-        GetProcessTimes(GetCurrentProcess(), &pc, &pe, &pk, &pu);
         static u64 last_idle = 0, last_total = 0, last_ours = 0;
-        u64 idle = ft(si), total = ft(sk) + ft(su), ours = ft(pk) + ft(pu);  // kernel time includes idle
+        u64 idle = hu.idle, total = hu.total, ours = hu.ours;
         double sys_busy = total > last_total ? 100.0 * (1.0 - double(idle - last_idle) / double(total - last_total)) : 0;
         double our_share = total > last_total ? 100.0 * double(ours - last_ours) / double(total - last_total) : 0;
         if (last_fps_at > 0)
           LOG_I("perf", "%.1f frames/s; CPU: machine %.0f%%, this process %.0f%%; %.0f page faults/s, working set %llu MiB; "
                 "busiest threads: %s",
                 double(f - last_flips) / (now - last_fps_at), sys_busy, our_share,
-                double(pmc.PageFaultCount - last_faults) / (now - last_fps_at), (unsigned long long)(pmc.WorkingSetSize >> 20),
+                double(hu.page_faults - last_faults) / (now - last_fps_at), (unsigned long long)(hu.working_set >> 20),
                 busy.c_str());
         if (last_fps_at > 0) LOG_I("perf", "%s", audio_report().c_str());
         if (last_fps_at > 0 && !c.headless) LOG_I("perf", "%s", gpu::display::report().c_str());
-        last_faults = pmc.PageFaultCount;
+        last_faults = hu.page_faults;
         last_idle = idle;
         last_total = total;
         last_ours = ours;

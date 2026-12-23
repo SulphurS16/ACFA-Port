@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <deque>
+#include <filesystem>
 #include <mutex>
 
 #include "runtime/config.h"
@@ -36,10 +37,14 @@ bool scripted(std::string*) { return false; }
 
 std::u16string utf16(const std::string& s) {
   if (s.empty()) return {};
+#ifdef _WIN32
   int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
   std::wstring w(size_t(n), L'\0');
   MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), w.data(), n);
   return std::u16string(w.begin(), w.end());
+#else
+  return std::filesystem::path(std::u8string(s.begin(), s.end())).u16string();
+#endif
 }
 
 std::string date_text(s64 t) {

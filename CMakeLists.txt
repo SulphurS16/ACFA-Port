@@ -1,5 +1,8 @@
 cmake_minimum_required(VERSION 3.25)
-project(acfa LANGUAGES C CXX RC)
+project(acfa LANGUAGES C CXX)
+if(WIN32)
+  enable_language(RC)
+endif()
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -10,7 +13,9 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
-add_compile_definitions(_WIN32_WINNT=0x0A00 WINVER=0x0A00 NOMINMAX UNICODE _UNICODE)
+if(WIN32)
+  add_compile_definitions(_WIN32_WINNT=0x0A00 WINVER=0x0A00 NOMINMAX UNICODE _UNICODE)
+endif()
 
 # The port's version (VERSION; the release's changelog names it), shown by the launcher and logged
 # by the game: a generated header that only those two main.cpp include, so a new version rebuilds
@@ -38,7 +43,9 @@ if(MINGW)
 endif()
 add_compile_options(-ffile-prefix-map=${CMAKE_SOURCE_DIR}=.)
 # UTF-8 process code page for every executable (paths with any characters).
-set(ACFA_UTF8_RC ${CMAKE_SOURCE_DIR}/src/common/utf8.rc)
+if(WIN32)
+  set(ACFA_UTF8_RC ${CMAKE_SOURCE_DIR}/src/common/utf8.rc)
+endif()
 
 # ---- third party ----
 file(GLOB ZLIB_SRC ${CMAKE_SOURCE_DIR}/third_party/zlib/*.c)
@@ -57,7 +64,12 @@ add_library(acfa_common STATIC
   src/common/settings_file.cpp
   src/common/sfo.cpp)
 target_include_directories(acfa_common PUBLIC ${CMAKE_SOURCE_DIR}/src)
-target_link_libraries(acfa_common PUBLIC acfa_zlib bcrypt)
+if(WIN32)
+  target_link_libraries(acfa_common PUBLIC acfa_zlib bcrypt)
+else()
+  find_package(OpenSSL REQUIRED COMPONENTS Crypto)
+  target_link_libraries(acfa_common PUBLIC acfa_zlib OpenSSL::Crypto)
+endif()
 target_compile_options(acfa_common PRIVATE -Wall -Wextra)
 
 # ---- PPU decoding (shared by recompiler and runtime) ----
@@ -115,15 +127,39 @@ if(ACFA_GEN_SRC)
   target_include_directories(acfa_spu_gen PRIVATE ${CMAKE_SOURCE_DIR}/src)
   target_compile_options(acfa_spu_gen PRIVATE -O2 ${ACFA_CPU_FLAGS} -fno-strict-aliasing -w)
 
-  add_executable(acfa ${ACFA_RT_SRC} ${ACFA_UTF8_RC} src/runtime/game.rc)
+  # Host-specific parts: Win32 (window, controllers, audio) or SDL3 on Linux.
+  set(ACFA_WIN32_SRC
+    ${CMAKE_SOURCE_DIR}/src/runtime/gpu/window.cpp
+    ${CMAKE_SOURCE_DIR}/src/runtime/gamepads.cpp
+    ${CMAKE_SOURCE_DIR}/src/runtime/audio/audio_out.cpp)
+  set(ACFA_LINUX_SRC
+    ${CMAKE_SOURCE_DIR}/src/runtime/gpu/window_sdl.cpp
+    ${CMAKE_SOURCE_DIR}/src/runtime/gamepads_sdl.cpp
+    ${CMAKE_SOURCE_DIR}/src/runtime/audio/audio_out_sdl.cpp)
+  if(WIN32)
+    list(REMOVE_ITEM ACFA_RT_SRC ${ACFA_LINUX_SRC})
+    add_executable(acfa ${ACFA_RT_SRC} ${ACFA_UTF8_RC} src/runtime/game.rc)
+  else()
+    list(REMOVE_ITEM ACFA_RT_SRC ${ACFA_WIN32_SRC})
+    add_executable(acfa ${ACFA_RT_SRC} src/runtime/linux/vkd3d_compile.cpp)
+  endif()
   if(NOT ACFA_DEV)  # players' builds open no console window (the run log holds every message)
     set_target_properties(acfa PROPERTIES WIN32_EXECUTABLE ON)
   endif()
   target_include_directories(acfa PRIVATE ${CMAKE_SOURCE_DIR}/src ${ACFA_VERSION_DIR})
   target_compile_options(acfa PRIVATE ${ACFA_CPU_FLAGS} -fno-strict-aliasing -Wall -Wextra -Wno-unused-parameter -g)
   # Whole-archive: the function table references everything anyway; keeps HLE registrars alive.
-  target_link_libraries(acfa PRIVATE acfa_ppu_gen acfa_spu_gen acfa_spu acfa_ppu acfa_common d3d11 dxgi d3dcompiler d2d1 dwrite ole32 psapi
-                        synchronization hid setupapi)
+  if(WIN32)
+    target_link_libraries(acfa PRIVATE acfa_ppu_gen acfa_spu_gen acfa_spu acfa_ppu acfa_common d3d11 dxgi d3dcompiler d2d1 dwrite ole32 psapi
+                          synchronization hid setupapi)
+  else()
+    # Direct3D 11 through DXVK native, HLSL through vkd3d's D3DCompile; Win32 types from DXVK's
+    # headers and the few kernel calls in src/runtime/linux/include/windows.h.
+    find_package(PkgConfig REQUIRED)
+    pkg_check_modules(ACFA_HOST REQUIRED IMPORTED_TARGET dxvk-d3d11 dxvk-dxgi libvkd3d-utils sdl3 pangocairo)
+    target_include_directories(acfa BEFORE PRIVATE ${CMAKE_SOURCE_DIR}/src/runtime/linux/include)
+    target_link_libraries(acfa PRIVATE acfa_ppu_gen acfa_spu_gen acfa_spu acfa_ppu acfa_common PkgConfig::ACFA_HOST pthread)
+  endif()
 endif()
 
 # ---- preparation tool ----
@@ -138,33 +174,35 @@ target_link_libraries(acfa-prep PRIVATE acfa_common)
 target_compile_options(acfa-prep PRIVATE -Wall -Wextra)
 
 # ---- launcher (players' setup and start; no game data or game-derived code) ----
-add_executable(acfa-launcher WIN32
-  src/launcher/main.cpp
-  src/launcher/setup.cpp
-  src/launcher/inputs.cpp
-  src/launcher/process.cpp
-  src/launcher/rpcs3.cpp
-  src/launcher/download.cpp
-  src/launcher/source.cpp
-  src/launcher/install.cpp
-  src/launcher/launcher.rc)
-# The launcher's file version (its properties): the numbers of VERSION, for its resource file only.
-string(REGEX MATCH "^([0-9]+)\\.([0-9]+)\\.([0-9]+)" acfa_version_numbers "${ACFA_VERSION}")
-set_source_files_properties(src/launcher/launcher.rc PROPERTIES COMPILE_DEFINITIONS
-  "ACFA_VERSION_MAJOR=${CMAKE_MATCH_1};ACFA_VERSION_MINOR=${CMAKE_MATCH_2};ACFA_VERSION_PATCH=${CMAKE_MATCH_3}")
-# A release launcher carries the port's sources (a zip of the exported tree, made by
-# tools/release/export.py) and unpacks them into its install folder (src/launcher/source.h).
-set(ACFA_SOURCE_ZIP "" CACHE FILEPATH "Zip of the port's sources to embed in the launcher (releases)")
-if(ACFA_SOURCE_ZIP)
-  file(TO_CMAKE_PATH "${ACFA_SOURCE_ZIP}" acfa_source_zip)
-  file(WRITE ${CMAKE_BINARY_DIR}/launcher_source.rc "2 RCDATA \"${acfa_source_zip}\"\n")
-  target_sources(acfa-launcher PRIVATE ${CMAKE_BINARY_DIR}/launcher_source.rc)
-  set_source_files_properties(${CMAKE_BINARY_DIR}/launcher_source.rc PROPERTIES OBJECT_DEPENDS "${acfa_source_zip}")
+if(WIN32)
+  add_executable(acfa-launcher WIN32
+    src/launcher/main.cpp
+    src/launcher/setup.cpp
+    src/launcher/inputs.cpp
+    src/launcher/process.cpp
+    src/launcher/rpcs3.cpp
+    src/launcher/download.cpp
+    src/launcher/source.cpp
+    src/launcher/install.cpp
+    src/launcher/launcher.rc)
+  # The launcher's file version (its properties): the numbers of VERSION, for its resource file only.
+  string(REGEX MATCH "^([0-9]+)\\.([0-9]+)\\.([0-9]+)" acfa_version_numbers "${ACFA_VERSION}")
+  set_source_files_properties(src/launcher/launcher.rc PROPERTIES COMPILE_DEFINITIONS
+    "ACFA_VERSION_MAJOR=${CMAKE_MATCH_1};ACFA_VERSION_MINOR=${CMAKE_MATCH_2};ACFA_VERSION_PATCH=${CMAKE_MATCH_3}")
+  # A release launcher carries the port's sources (a zip of the exported tree, made by
+  # tools/release/export.py) and unpacks them into its install folder (src/launcher/source.h).
+  set(ACFA_SOURCE_ZIP "" CACHE FILEPATH "Zip of the port's sources to embed in the launcher (releases)")
+  if(ACFA_SOURCE_ZIP)
+    file(TO_CMAKE_PATH "${ACFA_SOURCE_ZIP}" acfa_source_zip)
+    file(WRITE ${CMAKE_BINARY_DIR}/launcher_source.rc "2 RCDATA \"${acfa_source_zip}\"\n")
+    target_sources(acfa-launcher PRIVATE ${CMAKE_BINARY_DIR}/launcher_source.rc)
+    set_source_files_properties(${CMAKE_BINARY_DIR}/launcher_source.rc PROPERTIES OBJECT_DEPENDS "${acfa_source_zip}")
+  endif()
+  target_include_directories(acfa-launcher PRIVATE ${CMAKE_SOURCE_DIR}/src ${ACFA_VERSION_DIR})
+  target_link_libraries(acfa-launcher PRIVATE acfa_common comctl32 winhttp shell32 ole32 uuid advapi32)
+  target_link_options(acfa-launcher PRIVATE -municode)
+  target_compile_options(acfa-launcher PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
+  set_target_properties(acfa-launcher PROPERTIES OUTPUT_NAME ACFA-Launcher)
 endif()
-target_include_directories(acfa-launcher PRIVATE ${CMAKE_SOURCE_DIR}/src ${ACFA_VERSION_DIR})
-target_link_libraries(acfa-launcher PRIVATE acfa_common comctl32 winhttp shell32 ole32 uuid advapi32)
-target_link_options(acfa-launcher PRIVATE -municode)
-target_compile_options(acfa-launcher PRIVATE -Wall -Wextra -Wno-missing-field-initializers)
-set_target_properties(acfa-launcher PROPERTIES OUTPUT_NAME ACFA-Launcher)
 
 # ---- media decoder test tool (development: checks the MPEG-2 decoder on the user's movies) ----
